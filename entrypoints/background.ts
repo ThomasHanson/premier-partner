@@ -1,38 +1,76 @@
-import {browser} from "wxt/browser";
-import ExtMessage, {MessageFrom, MessageType} from "@/entrypoints/types.ts";
+/**
+ * Background Service Worker
+ *
+ * Handles cross-tab communication for element picker
+ */
+
+import { storage } from 'wxt/storage';
 
 export default defineBackground(() => {
-    console.log('Hello background!', {id: browser.runtime.id});// background.js
+    console.log('[Background] Extension loaded', { id: browser.runtime.id });
 
-    // @ts-ignore
-    browser.sidePanel.setPanelBehavior({openPanelOnActionClick: true}).catch((error: any) => console.error(error));
+    // Listen for messages from extension pages
+    browser.runtime.onMessage.addListener((request, sender, sendResponse) => {
+        if (request.action === 'start-element-picker-mode') {
+            // Store the picker state so content scripts know to activate
+            storage.setItem('local:element_picker_active', 'true');
+            storage.setItem('local:element_picker_requester_tab', sender.tab?.id || 'unknown');
 
-    //monitor the event from extension icon click
-    browser.action.onClicked.addListener((tab) => {
-        // 发送消息给content-script.js
-        console.log("click icon")
-        console.log(tab)
-        browser.tabs.sendMessage(tab.id!, {messageType: MessageType.clickExtIcon});
-    });
+            // Send message to all tabs to activate picker mode
+            browser.tabs.query({}).then((tabs) => {
+                tabs.forEach(tab => {
+                    if (tab.id) {
+                        browser.tabs.sendMessage(tab.id, {
+                            action: 'activate-element-picker'
+                        }).catch(() => {
+                            // Ignore errors for tabs without content script
+                        });
+                    }
+                });
+            });
 
-    // background.js
-    browser.runtime.onMessage.addListener(async (message: ExtMessage, sender, sendResponse: (message: any) => void) => {
-        console.log("background:")
-        console.log(message)
-        if (message.messageType === MessageType.clickExtIcon) {
-            console.log(message)
+            sendResponse({ success: true });
             return true;
-        } else if (message.messageType === MessageType.changeTheme || message.messageType === MessageType.changeLocale) {
-            let tabs = await browser.tabs.query({active: true, currentWindow: true});
-            console.log(`tabs:${tabs.length}`)
-            if (tabs) {
-                for (const tab of tabs) {
-                    await browser.tabs.sendMessage(tab.id!, message);
-                }
-            }
-
         }
+
+        if (request.action === 'element-selected') {
+            // Element was selected, broadcast to options page
+            storage.setItem('local:element_picker_active', 'false');
+            storage.setItem('local:selected_element', JSON.stringify(request.element));
+
+            // Send message to options page
+            browser.runtime.sendMessage({
+                action: 'element-picker-result',
+                element: request.element
+            });
+
+            sendResponse({ success: true });
+            return true;
+        }
+
+        if (request.action === 'cancel-element-picker') {
+            storage.setItem('local:element_picker_active', 'false');
+
+            // Send cancel message to all tabs
+            browser.tabs.query({}).then((tabs) => {
+                tabs.forEach(tab => {
+                    if (tab.id) {
+                        browser.tabs.sendMessage(tab.id, {
+                            action: 'deactivate-element-picker'
+                        }).catch(() => { });
+                    }
+                });
+            });
+
+            sendResponse({ success: true });
+            return true;
+        }
+
+        return false;
     });
 
-
+    // Keep service worker alive
+    browser.runtime.onInstalled.addListener(() => {
+        console.log('[Background] Extension installed/updated');
+    });
 });
